@@ -245,19 +245,40 @@ public static class WorkItemFormat
         return text;
     }
 
-    public static string Comments(List<JsonElement> comments, int total)
+    /// <summary>
+    /// A comment as markdown. Newer comments are written in markdown: they stay as they are, only the long address of
+    /// a pasted image becomes the id ado_attachments file= takes.
+    /// </summary>
+    public static string CommentText(JsonElement comment)
+    {
+        var text = Json.Str(comment, "text") ?? "";
+        if (!IsMarkdown(comment)) return Html.ToMarkdown(text);
+        return Attachments.MarkdownImage.Replace(text, m =>
+            Attachments.IdOf(m.Groups["src"].Value) is { } id ? $"[image file={id}]"
+            : m.Groups["src"].Value.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ? "[image]" : m.Value).Replace("&amp;", "&").Replace("&nbsp;", " ").Trim();
+    }
+
+    public static bool IsMarkdown(JsonElement comment) => string.Equals(Json.Str(comment, "format"), "markdown", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Comments in a line each (long ones cut), or with <paramref name="full"/> whole, as they were written.</summary>
+    public static string Comments(List<JsonElement> comments, int total, bool full = false)
     {
         if (comments.Count == 0) return "no comments";
+        var cut = false;
         var sb = new StringBuilder($"comments ({(total > comments.Count ? $"last {comments.Count} of {total}" : comments.Count.ToString(CultureInfo.InvariantCulture))}):\n");
         foreach (var c in comments)
         {
             var who = Json.Str(Json.Obj(c, "createdBy"), "displayName");
             var when = Date(Json.Str(c, "createdDate"));
-            var text = Html.ToMarkdown(Json.Str(c, "text"));
+            var text = CommentText(c);
             // The id is what ado_comment edit= and delete= take.
             var id = c.TryGetProperty("id", out var cid) ? $" [comment {cid}]" : "";
-            sb.AppendLine($"- {when} {who}{id}: {Formatting.Collapse(text, 800)}");
+            if (full) { sb.AppendLine($"- {when} {who}{id}: {text.Replace("\r", "").Replace("\n", "\n  ")}"); continue; }
+            var line = Formatting.Collapse(text, 800);
+            sb.AppendLine($"- {when} {who}{id}: {line}");
+            cut |= line.Length == 800 && line.EndsWith('…');
         }
+        if (cut) sb.AppendLine("(… = cut: include=comment:<id> shows one whole, detail=full all of them)");
         return sb.ToString().TrimEnd();
     }
 

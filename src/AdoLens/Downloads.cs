@@ -41,21 +41,24 @@ public static class Downloads
     /// Streams <paramref name="url"/> into <paramref name="folder"/>\&lt;sub&gt;\&lt;name&gt;; the SHA-256 is computed on the way.
     /// A partly written file is removed when the download fails.
     /// </summary>
-    public static async Task<string> SaveAsync(AdoClient client, string url, string folder, string sub, string name, CancellationToken ct)
+    public static Task<string> SaveAsync(AdoClient client, string url, string folder, string sub, string name, CancellationToken ct) =>
+        SaveAsync(target => client.DownloadToAsync(url, target, ct), folder, sub, name);
+
+    /// <summary>The same for content that is already here: <paramref name="write"/> writes it into the file.</summary>
+    public static async Task<string> SaveAsync(Func<Stream, Task> write, string folder, string sub, string name)
     {
         var root = Path.GetFullPath(folder);
         var dir = Path.GetFullPath(Path.Combine(root, SafeName(sub)));
         if (!dir.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("the target folder is outside the download folder");
         Directory.CreateDirectory(dir);
         var path = FreePath(dir, SafeName(name));
-        long size;
         string sha;
         try
         {
             await using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20, useAsync: true))
             await using (var hashing = new HashingStream(file))
             {
-                size = await client.DownloadToAsync(url, hashing, ct);
+                await write(hashing);
                 sha = hashing.Hash();
             }
         }

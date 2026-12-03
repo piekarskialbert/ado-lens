@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.13.1 — 2026-12-03
+
+Comments and screenshots are read completely.
+
+- `ado_work_item include=comments detail=full` gives whole comments (they were always cut at 800 characters);
+  `include=comment:<id>` gives one comment whole, without the item around it. A cut comment says how to see the rest.
+- `ado_attachments` finds the images it missed - and then answered "no images": those in markdown comments (how Azure
+  DevOps writes comments now) and those embedded in the text (pasted from Word). Comment images are listed with the id
+  of their comment. When the comments cannot be read, the answer says so.
+- `ado_attachments file=` takes an attachment id or its full address, as comments name them (only of the connection's own
+  organization).
+- Fixed: `ado_comment edit=` wrote HTML into markdown comments, and `ado_undo` brought them back as HTML. A comment
+  keeps its format now, mentions included.
+- Fixed: setting acceptance criteria on a type without a criteria field (they go into the description) rewrote the
+  description and lost the images pasted into it. The criteria are added to it now.
+
 ## 0.13.0 — 2026-11-13
 
 Several projects of one organization in one connection.

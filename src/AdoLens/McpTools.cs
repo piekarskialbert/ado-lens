@@ -497,7 +497,7 @@ public static class WorkTools
     [Description("Work items by id: state, people, paths, filled fields, description and acceptance criteria as markdown, parent/children/related, linked code and builds.")]
     public static Task<string> WorkItem(Lens lens,
         [Description("One or more ids: 123 or 123;456.")] string ids,
-        [Description("Extra parts: comments, history (who changed what).")] string? include = null,
+        [Description("Extra parts: comments, history (who changed what); comment:<id> gives one comment whole.")] string? include = null,
         [Description("summary | normal | full.")] string? detail = null,
         string? connection = null,
         CancellationToken ct = default)
@@ -601,7 +601,7 @@ public static class WorkTools
             () => WorkTree.CreateAsync(lens, connection, project, parent, items, iteration, area, confirm, ct));
 
     [McpServerTool(Name = "ado_attachments"), Toolset(Toolsets.Code)]
-    [Description("Files of a work item and screenshots pasted into it: the list; file=<name or number> gives a document's text (PDF, Word, Excel, PowerPoint, e-mail, ZIP list, text) or shows images and scanned pages, file=all every image at once, file=\"1;3\" several; save=true streams it to disk (any size) and returns the path; add=<local path> attaches a file.")]
+    [Description("Files of a work item and screenshots pasted into it: the list; file=<name, number or attachment id> gives a document's text (PDF, Word, Excel, PowerPoint, e-mail, ZIP list, text) or shows images and scanned pages, file=all every image at once, file=\"1;3\" several; save=true streams it to disk (any size) and returns the path; add=<local path> attaches a file.")]
     public static async Task<IEnumerable<ModelContextProtocol.Protocol.ContentBlock>> AttachmentsTool(Lens lens, int id,
         string? file = null,
         [Description("PDF pages: 3 or 2-5.")] string? pages = null,

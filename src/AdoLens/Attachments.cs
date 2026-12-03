@@ -10,7 +10,8 @@ public static class Attachments
     const int MaxText = 12000;
     const string Rel = "AttachedFile";
 
-    sealed record Attached(string Name, string Url, long? Size, string? Comment);
+    /// <summary>A file of the item; <paramref name="Data"/>: the picture itself, when it is embedded in the text.</summary>
+    sealed record Attached(string Name, string Url, long? Size, string? Comment, byte[]? Data = null);
 
     static List<Attached> List(JsonElement wi) =>
         Json.Arr(wi, "relations").Where(r => Json.Str(r, "rel") == Rel).Select(r =>
@@ -21,35 +22,94 @@ public static class Attachments
         }).ToList();
 
     static readonly System.Text.RegularExpressions.Regex Img =
-        new(@"<img[^>]*?\bsrc=""(?<src>[^""]+/_apis/wit/attachments/[^""]+)""", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        new(@"<img\b[^>]*?\bsrc\s*=\s*(?<q>[""'])(?<src>.*?)\k<q>", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline);
 
-    /// <summary>Images pasted into the text fields and the comments (stored as attachments, but not listed with them).</summary>
-    static async Task<List<Attached>> InlineImagesAsync(Session session, JsonElement wi, CancellationToken ct)
+    /// <summary>A markdown image: ![name](address), where the address may hold a pair of brackets and be followed by a size.</summary>
+    internal static readonly System.Text.RegularExpressions.Regex MarkdownImage =
+        new(@"!\[(?<alt>[^\]]*)\]\(\s*(?<src>(?:[^()\s]|\([^()\s]*\))+)[^)]*\)");
+
+    static readonly System.Text.RegularExpressions.Regex AttachmentAddress =
+        new(@"/_apis/wit/attachments/(?<id>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <summary>The id of an attachment in its address, or null.</summary>
+    internal static string? IdOf(string address) => AttachmentAddress.Match(address) is { Success: true } m ? m.Groups["id"].Value.ToLowerInvariant() : null;
+
+    static string NameOf(string url) =>
+        System.Text.RegularExpressions.Regex.Match(url, @"fileName=(?<n>[^&]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase) is { Success: true } n
+            ? Uri.UnescapeDataString(n.Groups["n"].Value) : "image.png";
+
+    /// <summary>The addresses of the images in a text: HTML or markdown.</summary>
+    internal static IEnumerable<string> ImageSources(string? text) =>
+        string.IsNullOrEmpty(text) ? []
+        : Img.Matches(text).Select(m => System.Net.WebUtility.HtmlDecode(m.Groups["src"].Value))
+            .Concat(MarkdownImage.Matches(text).Select(m => m.Groups["src"].Value));
+
+    /// <summary>The bytes of a "data:image/png;base64,…" address (a picture pasted from Word), or null.</summary>
+    internal static byte[]? Embedded(string source)
+    {
+        var comma = source.IndexOf(',');
+        if (!source.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase) || comma < 0
+            || !source[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase)) return null;
+        try { return Convert.FromBase64String(source[(comma + 1)..]); }
+        catch (FormatException) { return null; }
+    }
+
+    /// <summary>
+    /// Images pasted into the text fields and the comments: stored as attachments that are not listed with them, or
+    /// embedded in the text itself. The note says when the comments could not be read, so "no images" is never a guess.
+    /// </summary>
+    static async Task<(List<Attached> Images, string? Note)> InlineImagesAsync(Session session, JsonElement wi, CancellationToken ct)
     {
         var found = new List<Attached>();
-        void From(string? html, string where)
+        void From(string? text, string where, string shortName)
         {
-            if (string.IsNullOrEmpty(html)) return;
-            foreach (System.Text.RegularExpressions.Match m in Img.Matches(html))
+            var embedded = 0;
+            foreach (var source in ImageSources(text))
             {
-                var url = System.Net.WebUtility.HtmlDecode(m.Groups["src"].Value);
-                if (found.Any(f => f.Url == url)) continue;
-                var name = System.Text.RegularExpressions.Regex.Match(url, @"fileName=(?<n>[^&]+)") is { Success: true } n ? Uri.UnescapeDataString(n.Groups["n"].Value) : "image.png";
-                found.Add(new Attached(name, url, null, $"pasted in {where}"));
+                if (Embedded(source) is { } data)
+                {
+                    embedded++;
+                    if (found.Any(f => f.Data is { } d && d.AsSpan().SequenceEqual(data))) continue;
+                    var extension = ImageMime(data)?.Split('/')[1].Replace("jpeg", "jpg") ?? "png";
+                    found.Add(new Attached($"{shortName}-{embedded}.{extension}", "", data.Length, $"pasted in {where}", data));
+                }
+                else if (IdOf(source) is { } id && !found.Any(f => IdOf(f.Url) == id))
+                    found.Add(new Attached(NameOf(source), source, null, $"pasted in {where}"));
             }
         }
         var fields = Json.Obj(wi, "fields");
         if (fields.ValueKind == JsonValueKind.Object)
-            foreach (var f in fields.EnumerateObject().Where(f => f.Value.ValueKind == JsonValueKind.String && f.Value.GetString()!.Contains("<img", StringComparison.OrdinalIgnoreCase)))
-                From(f.Value.GetString(), f.Name.Split('.')[^1]);
+            // System.History repeats the latest comment, which is read below with its id.
+            foreach (var f in fields.EnumerateObject().Where(f => f.Value.ValueKind == JsonValueKind.String && f.Name != "System.History"))
+                From(f.Value.GetString(), f.Name.Split('.')[^1], f.Name.Split('.')[^1]);
+        string? note = null;
         if (WorkItems.Field(wi, "System.TeamProject") is { } project)
             try
             {
-                foreach (var c in await session.Work.CommentsAsync(project, WorkItems.Id(wi), 100, ct))
-                    From(Json.Str(c, "text"), $"a comment by {Json.Str(Json.Obj(c, "createdBy"), "displayName")} {Json.Str(c, "createdDate")?[..10]}");
+                foreach (var c in await session.Work.CommentsAsync(project, WorkItems.Id(wi), 200, ct))
+                {
+                    var id = c.TryGetProperty("id", out var cid) ? cid.ToString() : "?";
+                    From(Json.Str(c, "text"), $"comment {id} by {Json.Str(Json.Obj(c, "createdBy"), "displayName")} {Json.Str(c, "createdDate")?[..10]}", $"comment-{id}");
+                }
             }
-            catch (AdoApiException) { }
-        return found;
+            catch (AdoApiException ex) { note = $"\nnote: the comments could not be read, images pasted there are missing ({Formatting.Collapse(ex.Message, 100)})"; }
+        return (found, note);
+    }
+
+    /// <summary>
+    /// The attachment id in <paramref name="file"/> when it is a GUID or the full address of an attachment. An address
+    /// of another organization or host is refused: the PAT is for this one.
+    /// </summary>
+    internal static string? IdFrom(string file, string organization)
+    {
+        file = file.Trim();
+        if (Guid.TryParseExact(file, "D", out var guid)) return guid.ToString("D");
+        if (!Uri.TryCreate(file, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http")) return null;
+        var own = uri.Host.Equals("dev.azure.com", StringComparison.OrdinalIgnoreCase)
+                  && uri.AbsolutePath.StartsWith($"/{Uri.EscapeDataString(organization)}/", StringComparison.OrdinalIgnoreCase)
+                  || uri.Host.Equals(organization + ".visualstudio.com", StringComparison.OrdinalIgnoreCase);
+        if (!own || uri.Scheme != "https") throw new ArgumentException($"only attachments of the organization {organization} can be read, not {uri.Host}{uri.AbsolutePath}");
+        return IdOf(uri.AbsolutePath) ?? throw new ArgumentException("the address is not one of a work item attachment (…/_apis/wit/attachments/<id>)");
     }
 
     /// <summary>At most this many files in one answer (file=all or a list of numbers).</summary>
@@ -73,29 +133,38 @@ public static class Attachments
         var session = lens.For(connection);
         var items = await session.Work.GetAsync([id], relations: true, ct: ct);
         if (items.Count == 0) return ($"no work item #{id} visible with this PAT", []);
-        var list = List(items[0]).Concat(await InlineImagesAsync(session, items[0], ct)).ToList();
+        var (inline, note) = await InlineImagesAsync(session, items[0], ct);
+        var attached = List(items[0]);
+        // An image attached and shown in the text too is one file.
+        var list = attached.Concat(inline.Where(i => i.Data is not null || !attached.Any(a => IdOf(a.Url) == IdOf(i.Url)))).ToList();
         var head = WorkItemFormat.Header(items[0]);
-        if (list.Count == 0) return ($"{head}: no attachments and no pasted images", []);
+        static string Download(Attached a) => a.Url + (a.Url.Contains('?') ? "&" : "?") + "download=true";
+        Task<byte[]> BytesAsync(Attached a) => a.Data is { } data ? Task.FromResult(data) : session.Client.GetBytesAsync(Download(a), MaxDownload, ct);
+        // By id or address, as a comment names it: also when it is not (or no longer) in the list.
+        Attached? byId = null;
+        if (!string.IsNullOrWhiteSpace(file) && IdFrom(file, session.Config.Organization) is { } wantedId)
+            byId = list.FirstOrDefault(a => IdOf(a.Url) == wantedId)
+                   ?? new Attached(file.Contains("fileName=", StringComparison.OrdinalIgnoreCase) ? NameOf(file) : wantedId, $"_apis/wit/attachments/{wantedId}", null, null);
+        if (list.Count == 0 && byId is null) return ($"{head}: no attachments and no pasted images{note}", []);
         if (string.IsNullOrWhiteSpace(file))
             return ($"{head}: {list.Count} file(s)\n" + string.Join('\n', list.Select((a, i) => $"{i + 1}. {a.Name}{Size(a.Size)}{(a.Comment is { Length: > 0 } c ? $" - {c}" : "")}")) +
-                    "\nfile=<name or number> reads one (documents as text, images and scans shown), file=all shows every image, file=\"1;3\" several; save=true saves it to disk (any size).", []);
+                    $"{note}\nfile=<name, number or attachment id> reads one (documents as text, images and scans shown), file=all shows every image, file=\"1;3\" several; save=true saves it to disk (any size).", []);
 
         // Several at once: file=all (every image, pasted or attached) or numbers "1;3;4".
-        var many = file.Trim().ToLowerInvariant() is "all" or "images" ? list.Where(IsImage).ToList()
+        var many = byId is not null ? null : file.Trim().ToLowerInvariant() is "all" or "images" ? list.Where(IsImage).ToList()
             : file.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is { Length: > 1 } numbers
                 ? numbers.Select(x => int.TryParse(x, out var k) && k >= 1 && k <= list.Count ? list[k - 1] : null).OfType<Attached>().ToList()
                 : null;
         if (many is not null)
         {
-            if (many.Count == 0) return ($"{head}: no images among its {list.Count} file(s)", []);
+            if (many.Count == 0) return ($"{head}: no images among its {list.Count} file(s){note}", []);
             var shown = new StringBuilder($"{head}: {Math.Min(many.Count, MaxMany)} of {many.Count} file(s)");
             var images = new List<(byte[] Bytes, string Mime)>();
             foreach (var a in many.Take(MaxMany))
             {
-                var url = a.Url + (a.Url.Contains('?') ? "&" : "?") + "download=true";
                 try
                 {
-                    var data = await session.Client.GetBytesAsync(url, MaxDownload, ct);
+                    var data = await BytesAsync(a);
                     var read = Documents.Read(a.Name, data, pages, part);
                     images.AddRange(read.Images);
                     shown.Append($"\n- {a.Name} ({Documents.Size(data.Length)}{(a.Comment is { Length: > 0 } c ? $", {c}" : "")})")
@@ -104,25 +173,31 @@ public static class Attachments
                 }
                 catch (AdoApiException ex) { shown.Append($"\n- {a.Name}: not read ({Formatting.Collapse(ex.Message, 80)})"); }
             }
-            if (many.Count > MaxMany) shown.Append($"\n… {many.Count - MaxMany} more: file=<numbers> for the rest");
-            return (shown.ToString(), images);
+            if (many.Count > MaxMany)
+                shown.Append($"\n… {many.Count - MaxMany} more: file=\"{string.Join(';', many.Skip(MaxMany).Take(MaxMany).Select(a => list.IndexOf(a) + 1))}\" shows the next");
+            return (shown.Append(note).ToString(), images);
         }
 
         var same = list.Select((a, i) => (a, i)).Where(x => x.a.Name.Equals(file.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
-        if (same.Count > 1)
+        if (same.Count > 1 && byId is null)
             return ($"{same.Count} files named {same[0].a.Name} on #{id}: pick one by number - {string.Join(", ", same.Select(x => $"file={x.i + 1}{Size(x.a.Size)}"))}", []);
-        var pick = int.TryParse(file, out var n) && n >= 1 && n <= list.Count ? list[n - 1]
+        var pick = byId is not null ? byId : int.TryParse(file, out var n) && n >= 1 && n <= list.Count ? list[n - 1]
             : list.FirstOrDefault(a => a.Name.Equals(file.Trim(), StringComparison.OrdinalIgnoreCase))
               ?? list.FirstOrDefault(a => a.Name.Contains(file.Trim(), StringComparison.OrdinalIgnoreCase));
         if (pick is null) return ($"no file '{file}' on #{id}; files: {string.Join(", ", list.Select(a => a.Name))}", []);
-        var download = pick.Url + (pick.Url.Contains('?') ? "&" : "?") + "download=true";
         if (save)
-            return (await Downloads.SaveAsync(session.Client, download, Downloads.BaseDir(lens.Settings), id.ToString(System.Globalization.CultureInfo.InvariantCulture), pick.Name, ct), []);
+        {
+            var (folder, sub) = (Downloads.BaseDir(lens.Settings), id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return (pick.Data is { } embedded
+                ? await Downloads.SaveAsync(async s => await s.WriteAsync(embedded, ct), folder, sub, pick.Name)
+                : await Downloads.SaveAsync(session.Client, Download(pick), folder, sub, pick.Name, ct), []);
+        }
 
-        string Link(string why) => $"{pick.Name}{Size(pick.Size)}: {why}.\nsave=true saves it to disk (streamed, any size); in a browser signed in to Azure DevOps: {pick.Url}";
+        string Link(string why) => $"{pick.Name}{Size(pick.Size)}: {why}.\nsave=true saves it to disk (streamed, any size)" +
+                                   (pick.Url.StartsWith("https", StringComparison.OrdinalIgnoreCase) ? $"; in a browser signed in to Azure DevOps: {pick.Url}" : "");
         if (pick.Size > MaxDownload) return (Link($"larger than {MaxDownload / 1024 / 1024} MB, too large to read here"), []);
         byte[] bytes;
-        try { bytes = await session.Client.GetBytesAsync(download, MaxDownload, ct); }
+        try { bytes = await BytesAsync(pick); }
         catch (AdoApiException ex) when (ex.Message.Contains("larger than", StringComparison.Ordinal)) { return (Link(ex.Message), []); }
 
         var content = Documents.Read(pick.Name, bytes, pages, part);

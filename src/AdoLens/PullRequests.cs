@@ -221,7 +221,7 @@ public static partial class PullRequestQueries
     private static partial Regex Mention();
 
     /// <summary>"@[name]" in PR markdown becomes "@&lt;id&gt;", which notifies the person.</summary>
-    static async Task<string> MentionsAsync(Identities people, string text, CancellationToken ct)
+    internal static async Task<string> MentionsAsync(Identities people, string text, CancellationToken ct)
     {
         var result = text;
         foreach (Match m in Mention().Matches(text))

@@ -39,6 +39,9 @@ public static partial class WorkQueries
         return items.ToDictionary(WorkItems.Id, WorkItemFormat.Header);
     }
 
+    [GeneratedRegex(@"\bcomment\s*[:=#]\s*(?<id>\d+)")]
+    private static partial Regex OneComment();
+
     public static async Task<string> ItemAsync(Lens lens, string? connection, string ids, string? include, string? detail, CancellationToken ct = default)
     {
         var d = Detail(detail);
@@ -47,6 +50,20 @@ public static partial class WorkQueries
         var session = lens.For(connection);
         var work = session.Work;
         var inc = (include ?? "").ToLowerInvariant();
+
+        // include=comment:<id>: only that comment, whole - not the item around it again.
+        if (OneComment().Match(inc) is { Success: true } one)
+        {
+            var commentId = int.Parse(one.Groups["id"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            var owner = await work.GetAsync([wanted[0]], relations: false, ["System.Id", "System.TeamProject", "System.WorkItemType", "System.State", "System.Title"], ct);
+            if (owner.Count == 0) return $"no work item #{wanted[0]} visible with this PAT";
+            try
+            {
+                var comment = await work.CommentAsync(WorkItems.Field(owner[0], "System.TeamProject")!, wanted[0], commentId, ct);
+                return WorkItemFormat.Header(owner[0]) + "\n" + WorkItemFormat.Comments([comment], 1, full: true);
+            }
+            catch (AdoApiException ex) when (ex.Status == System.Net.HttpStatusCode.NotFound) { return $"no comment {commentId} on {WorkItemFormat.Header(owner[0])}"; }
+        }
 
         if (wanted.Count > MaxItemsWithDetails && d != "summary") d = "summary";
         var items = await work.GetAsync(wanted, relations: d != "summary", ct: ct);
@@ -65,7 +82,7 @@ public static partial class WorkQueries
             {
                 var total = Json.Obj(wi, "fields").TryGetProperty("System.CommentCount", out var cc) && cc.TryGetInt32(out var n) ? n : 0;
                 var comments = await work.CommentsAsync(project, WorkItems.Id(wi), d == "full" ? 100 : 10, ct);
-                sb.AppendLine(WorkItemFormat.Comments(comments, total));
+                sb.AppendLine(WorkItemFormat.Comments(comments, total, d == "full"));
             }
             if (inc.Contains("history") && project is not null)
                 sb.AppendLine(WorkItemFormat.History(await work.UpdatesAsync(project, WorkItems.Id(wi), ct), s, d));
@@ -279,8 +296,8 @@ public static partial class WorkQueries
         var project = WorkItems.Field(items[0], "System.TeamProject")!;
         if (delete is { } gone) return await DeleteCommentAsync(lens, session, items[0], project, gone, confirm, ct);
         if (string.IsNullOrWhiteSpace(text)) throw new ArgumentException("text is required");
+        if (!string.IsNullOrWhiteSpace(edit)) return await EditCommentAsync(lens, session, items[0], project, edit.Trim(), text, ct);
         var html = await CommentHtmlAsync(session.People, text, ct);
-        if (!string.IsNullOrWhiteSpace(edit)) return await EditCommentAsync(lens, session, items[0], project, edit.Trim(), html, ct);
         var added = await session.Work.AddCommentAsync(project, id, html, ct);
         Audit.Write(lens, session.Config.Connection, [CommentEntry(Audit.NewBatch(), "ado_comment", items[0], project, added)]);
         var mentions = Mention().Matches(text).Count;
@@ -290,13 +307,13 @@ public static partial class WorkQueries
 
     static string Excerpt(JsonElement comment) =>
         $"{Json.Str(Json.Obj(comment, "createdBy"), "displayName")} {Json.Str(comment, "createdDate")?[..Math.Min(10, Json.Str(comment, "createdDate")!.Length)]}: " +
-        $"\"{Formatting.Collapse(Html.ToMarkdown(Json.Str(comment, "text")), 120)}\"";
+        $"\"{Formatting.Collapse(WorkItemFormat.CommentText(comment), 120)}\"";
 
     static string? ForbiddenHint(AdoApiException ex) =>
         ex.Status is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.BadRequest
             ? " - Azure DevOps lets only the author change or delete a comment" : null;
 
-    static async Task<string> EditCommentAsync(Lens lens, Session session, JsonElement wi, string project, string which, string html, CancellationToken ct)
+    static async Task<string> EditCommentAsync(Lens lens, Session session, JsonElement wi, string project, string which, string text, CancellationToken ct)
     {
         JsonElement old;
         if (which.Equals("last", StringComparison.OrdinalIgnoreCase))
@@ -311,13 +328,16 @@ public static partial class WorkQueries
         else if (int.TryParse(which, out var cid)) old = await session.Work.CommentAsync(project, WorkItems.Id(wi), cid, ct);
         else throw new ArgumentException("edit takes a comment id (ado_work_item include=comments shows them) or 'last'");
         var commentId = old.GetProperty("id").GetInt32();
+        // A comment keeps its format: newer ones are markdown (mentions as @<id>), older ones HTML.
+        var format = WorkItemFormat.IsMarkdown(old) ? "markdown" : "html";
+        var body = format == "markdown" ? await PullRequestQueries.MentionsAsync(session.People, text, ct) : await CommentHtmlAsync(session.People, text, ct);
         JsonElement now;
-        try { now = await session.Work.UpdateCommentAsync(project, WorkItems.Id(wi), commentId, html, ct); }
+        try { now = await session.Work.UpdateCommentAsync(project, WorkItems.Id(wi), commentId, body, format, ct); }
         catch (AdoApiException ex) when (ForbiddenHint(ex) is { } hint) { throw new InvalidOperationException(ex.Message + hint); }
         Audit.Write(lens, session.Config.Connection, [new AuditEntry
         {
             Batch = Audit.NewBatch(), Tool = "ado_comment", Kind = "comment-edit", Id = WorkItems.Id(wi), Project = project, Title = WorkItems.Field(wi, "System.Title"),
-            CommentId = commentId, BeforeText = Json.Str(old, "text"), AfterText = Json.Str(now, "text") ?? html,
+            CommentId = commentId, BeforeText = Json.Str(old, "text"), AfterText = Json.Str(now, "text") ?? body, Format = format,
         }]);
         return $"replaced comment {commentId} on {WorkItemFormat.Header(wi)} (was {Excerpt(old)}); ado_undo puts the old text back";
     }
@@ -334,7 +354,7 @@ public static partial class WorkQueries
         Audit.Write(lens, session.Config.Connection, [new AuditEntry
         {
             Batch = Audit.NewBatch(), Tool = "ado_comment", Kind = "comment-delete", Id = WorkItems.Id(wi), Project = project, Title = WorkItems.Field(wi, "System.Title"),
-            CommentId = commentId, BeforeText = Json.Str(old, "text"),
+            CommentId = commentId, BeforeText = Json.Str(old, "text"), Format = WorkItemFormat.IsMarkdown(old) ? "markdown" : "html",
         }]);
         return $"deleted comment {commentId} on {WorkItemFormat.Header(wi)} ({Excerpt(old)})";
     }
