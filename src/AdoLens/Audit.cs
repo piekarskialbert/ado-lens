@@ -25,6 +25,8 @@ public sealed record AuditEntry
     /// <summary>A comment's text (HTML) before and after an edit; before a delete.</summary>
     public string? BeforeText { get; init; }
     public string? AfterText { get; init; }
+    /// <summary>The comment's format, "markdown" or "html" (entries before 0.13.1 have none).</summary>
+    public string? Format { get; init; }
     public string? Rel { get; init; }
     public int? Target { get; init; }
     public string? Tool { get; init; }
@@ -228,12 +230,12 @@ public static class Audit
                         var now = await work.CommentAsync(e.Project!, e.Id, e.CommentId!.Value, ct);
                         if (!Same(Html.ToMarkdown(Json.Str(now, "text")), Html.ToMarkdown(e.AfterText)))
                         { results.Add($"#{e.Id}: comment {e.CommentId} was changed since - left as it is"); break; }
-                        await work.UpdateCommentAsync(e.Project!, e.Id, e.CommentId.Value, e.BeforeText ?? "", ct);
+                        await work.UpdateCommentAsync(e.Project!, e.Id, e.CommentId.Value, e.BeforeText ?? "", e.Format ?? (WorkItemFormat.IsMarkdown(now) ? "markdown" : "html"), ct);
                         results.Add($"#{e.Id}: comment {e.CommentId} has its old text again");
                         break;
                     }
                     case "comment-delete":
-                        var back = await work.AddCommentAsync(e.Project!, e.Id, e.BeforeText ?? "", ct);
+                        var back = await work.AddCommentAsync(e.Project!, e.Id, e.BeforeText ?? "", ct, e.Format);
                         results.Add($"#{e.Id}: the deleted comment is back as comment {(back.TryGetProperty("id", out var bid) ? bid.ToString() : "?")} (today's date)");
                         break;
                     case "create":

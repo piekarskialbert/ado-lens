@@ -153,14 +153,16 @@ public sealed class WorkItems(AdoClient client, MetadataService meta, Identities
     public Task<JsonElement> PatchAsync(int id, List<object> ops, CancellationToken ct = default) =>
         client.PatchAsync($"_apis/wit/workitems/{id}", ops, ct);
 
-    public Task<JsonElement> AddCommentAsync(string project, int id, string html, CancellationToken ct = default) =>
-        client.PostAsync($"{AdoClient.Scope(project)}_apis/wit/workItems/{id}/comments?{CommentsApi}", new { text = html }, ct);
+    /// <param name="format">"markdown" or "html"; null: what Azure DevOps takes by default (HTML).</param>
+    public Task<JsonElement> AddCommentAsync(string project, int id, string text, CancellationToken ct = default, string? format = null) =>
+        client.PostAsync($"{AdoClient.Scope(project)}_apis/wit/workItems/{id}/comments?{(format is null ? "" : $"format={format}&")}{CommentsApi}", new { text }, ct);
 
     public Task<JsonElement> CommentAsync(string project, int id, int commentId, CancellationToken ct = default) =>
         client.GetAsync($"{AdoClient.Scope(project)}_apis/wit/workItems/{id}/comments/{commentId}?{CommentsApi}", ct);
 
-    public Task<JsonElement> UpdateCommentAsync(string project, int id, int commentId, string html, CancellationToken ct = default) =>
-        client.SendAsync(HttpMethod.Patch, $"{AdoClient.Scope(project)}_apis/wit/workItems/{id}/comments/{commentId}?{CommentsApi}", new { text = html }, "application/json", ct);
+    /// <summary>Replaces a comment's text; <paramref name="format"/> is the format of that text ("markdown" or "html").</summary>
+    public Task<JsonElement> UpdateCommentAsync(string project, int id, int commentId, string text, string format, CancellationToken ct = default) =>
+        client.SendAsync(HttpMethod.Patch, $"{AdoClient.Scope(project)}_apis/wit/workItems/{id}/comments/{commentId}?format={format}&{CommentsApi}", new { text }, "application/json", ct);
 
     public Task<JsonElement> DeleteCommentAsync(string project, int id, int commentId, CancellationToken ct = default) =>
         client.SendAsync(HttpMethod.Delete, $"{AdoClient.Scope(project)}_apis/wit/workItems/{id}/comments/{commentId}?{CommentsApi}", null, null, ct);
@@ -191,8 +193,11 @@ public sealed class WorkItems(AdoClient client, MetadataService meta, Identities
             else
             {
                 // Types without the field (e.g. some CMMI or custom requirement types): the criteria become a section of the description.
-                var description = r.Description ?? (current is { } c ? Html.ToMarkdown(Field(c, DescriptionRef)) : "");
-                set[DescriptionRef] = Html.FromMarkdown(description.TrimEnd() + "\n\n# Acceptance criteria\n" + r.AcceptanceCriteria);
+                // An existing description stays as it is (through markdown it would lose its pasted images).
+                var section = "# Acceptance criteria\n" + r.AcceptanceCriteria;
+                set[DescriptionRef] = r.Description is null && current is { } c
+                    ? (Field(c, DescriptionRef) ?? "") + Html.FromMarkdown(section)
+                    : Html.FromMarkdown((r.Description ?? "").TrimEnd() + "\n\n" + section);
                 notes.Add($"{type.Name} has no Acceptance Criteria field: the criteria were added to the description");
             }
         }
